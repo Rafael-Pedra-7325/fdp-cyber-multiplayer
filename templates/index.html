@@ -36,7 +36,7 @@
       <button class="icon-btn" id="btn-rules" title="Manual de Regras">📖</button>
       <button class="icon-btn" id="btn-history" title="Melhores Momentos" style="display:none;">🏆</button>
       <button class="icon-btn" id="btn-sound" title="Som Ligado/Desligado">🔊</button>
-      <button class="icon-btn danger hidden" id="btn-leave" title="Sair da Sala">🚪</button>
+      <button class="btn btn-sm btn-outline hidden" id="btn-leave" title="Voltar à tela inicial; a partida continua para os demais">← Voltar</button>
     </div>
   </header>
 
@@ -49,7 +49,7 @@
         <h1 class="hero-title">FOI DE <span class="neon-text">PROPÓSITO</span></h1>
         <p class="hero-sub">
           O jogo de cartas mais politicamente incorreto da galáxia — agora em edição tecnológica com
-          <strong id="meta-total-cards">1.050+</strong> cartas, 5 baralhos e 8 modos de caos.
+          <strong id="meta-total-cards">1.050+</strong> cartas, 5 baralhos e 7 modos de caos.
         </p>
 
         <div class="profile-setup">
@@ -72,7 +72,7 @@
           <div class="divider"><span>OU ENTRE COM UM CÓDIGO</span></div>
 
           <div class="join-row">
-            <input type="text" id="input-room-code" maxlength="6" placeholder="CÓDIGO (EX: X9K2P)" autocomplete="off" />
+            <input type="text" id="input-room-code" maxlength="7" placeholder="CÓDIGO (EX: X9K2P7)" autocomplete="off" />
             <button id="btn-join-room" class="btn btn-cyan">ENTRAR</button>
           </div>
         </div>
@@ -104,7 +104,7 @@
             <button id="btn-start-game" class="btn btn-primary btn-lg full-width">
               🚀 INICIAR PARTIDA
             </button>
-            <p class="hint-text" id="start-hint">Mínimo de 3 jogadores (ou 2 com Rando / Democracia).</p>
+            <p class="hint-text" id="start-hint">Mínimo de 3 jogadores para iniciar.</p>
           </div>
           <div class="guest-wait-area hidden" id="guest-wait-area">
             <div class="pulse-dot"></div>
@@ -135,11 +135,11 @@
           <div class="config-sliders">
             <div class="slider-item">
               <label>PONTOS PARA VENCER: <strong id="lbl-max-score">7</strong></label>
-              <input type="range" id="cfg-max-score" min="3" max="15" value="7" />
+              <input type="range" id="cfg-max-score" min="3" max="20" value="7" />
             </div>
             <div class="slider-item">
               <label>TEMPO POR RODADA: <strong id="lbl-timer">60s</strong></label>
-              <input type="range" id="cfg-timer" min="0" max="120" step="15" value="60" />
+              <input type="range" id="cfg-timer" min="0" max="180" step="15" value="60" />
             </div>
           </div>
 
@@ -280,7 +280,7 @@
       <div class="qr-wrapper">
         <img id="qr-image" alt="QR Code da Sala" />
       </div>
-      <button class="btn btn-primary full-width" id="btn-close-qr">Fechar</button>
+      <button class="btn btn-primary full-width" id="btn-close-qr">← Voltar à sala</button>
     </div>
   </div>
 
@@ -305,15 +305,18 @@
 
         <h4>🔥 Modos Especiais</h4>
         <ul>
-          <li><strong>🤖 Rando Cardrissian:</strong> Um bot fantasma joga cartas aleatórias toda rodada. Se o Rando vencer o jogo, todos os humanos perdem na vergonha!</li>
-          <li><strong>🎰 Aposta Arriscada:</strong> Quem tiver ≥ 1 ponto pode apostar 1 ponto para mandar uma <strong>2ª jogada</strong> na mesma rodada. Quem vencer leva todos os pontos do pote!</li>
+          <li><strong>🎰 Aposta Arriscada:</strong> Depois que todos enviarem a jogada principal, abre uma janela de 15 segundos. Quem tiver ≥ 1 ponto pode apostar 1 ponto para mandar uma <strong>2ª jogada</strong>. Quem vencer leva todos os pontos do pote!</li>
           <li><strong>⚔️ Reinado do FDP:</strong> Quem ganha a rodada vira o próximo Juiz.</li>
           <li><strong>🗳️ Democracia Caótica:</strong> Sem Juiz! Todos jogam e todos votam na melhor resposta.</li>
           <li><strong>⚡ Modo Relâmpago:</strong> 25 segundos por rodada — dormiu, jogou aleatório!</li>
           <li><strong>🔄 Troca Tática (Reboot):</strong> Use 1 troca grátis por partida ou gaste 1 ponto para trocar quantas cartas quiser da sua mão.</li>
           <li><strong>✨ Cartas Coringa:</strong> Cartas em branco para digitar sua própria piada interna na hora!</li>
+          <li><strong>☢️ Caos Supremo:</strong> Apostas, Coringas e Troca Tática ficam ativos juntos.</li>
+          <li><strong>🔥 Sobrevivência & Combos:</strong> Mais cartas de escolha dupla ou tripla e Troca Tática liberada.</li>
         </ul>
+        <p>São necessários pelo menos <strong>3 jogadores</strong> para iniciar. Depois que a partida começa, novas entradas ficam fechadas; quem já estava na sala pode reconectar.</p>
       </div>
+      <div class="modal-actions"><button class="btn btn-outline" id="btn-rules-back">← Voltar à sala</button></div>
     </div>
   </div>
 
@@ -325,6 +328,7 @@
         <button class="icon-btn-sm" id="btn-close-history">✖</button>
       </div>
       <div id="history-list" class="history-list"></div>
+      <div class="modal-actions"><button class="btn btn-outline" id="btn-history-back">← Voltar à sala</button></div>
     </div>
   </div>
 
