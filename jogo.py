@@ -6,6 +6,7 @@ cartas coringa editáveis e controle de tempo automático.
 """
 
 import random
+import secrets
 import time
 import uuid
 from cards_data import WHITE_DECKS, BLACK_DECKS, DECK_METADATA
@@ -19,16 +20,10 @@ GAME_MODES = {
         "desc": "O Juiz (FDP da Rodada) rotaciona e escolhe a combinação mais absurda.",
         "icon": "👑",
     },
-    "rando": {
-        "id": "rando",
-        "name": "Rando Cardrissian",
-        "desc": "Um bot fantasma joga cartas aleatórias toda rodada. Se ele vencer o jogo, todos os humanos passam vergonha!",
-        "icon": "🤖",
-    },
     "aposta": {
         "id": "aposta",
         "name": "Aposta Arriscada (Dobro ou Nada)",
-        "desc": "Gaste 1 ponto acumulado para jogar uma 2ª resposta na rodada. O vencedor leva o pote inteiro!",
+        "desc": "Depois das jogadas principais, há 15 segundos para apostar 1 ponto e enviar uma 2ª resposta. O vencedor leva o pote!",
         "icon": "🎰",
     },
     "reinado": {
@@ -52,7 +47,7 @@ GAME_MODES = {
     "caos_total": {
         "id": "caos_total",
         "name": "Caos Supremo (+Coringas & Apostas)",
-        "desc": "Ativa Rando Cardrissian, Apostas, Cartas Coringa em branco e Troca Tática ao mesmo tempo!",
+        "desc": "Ativa Apostas, Cartas Coringa em branco e Troca Tática ao mesmo tempo!",
         "icon": "☢️",
     },
     "haiku_boost": {
@@ -69,25 +64,25 @@ AVATARS = ["💀", "😈", "🤡", "👽", "🦊", "🐙", "🤖", "🔥", "⚡"
 def generate_room_code(existing_codes):
     chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     for _ in range(200):
-        code = "".join(random.choices(chars, k=5))
+        code = "".join(secrets.choice(chars) for _ in range(6))
         if code not in existing_codes:
             return code
-    return "".join(random.choices(chars, k=6))
+    return "".join(secrets.choice(chars) for _ in range(7))
 
 
 class Player:
-    def __init__(self, name, sid, avatar=None, token=None, is_bot=False):
+    def __init__(self, name, sid, avatar=None, token=None):
         self.token = token or str(uuid.uuid4())
         # ID público: é o único identificador enviado aos outros jogadores.
         # O token (secreto) nunca sai do servidor, exceto para o próprio dono.
-        self.pid = "bot" if is_bot else uuid.uuid4().hex[:10]
+        self.pid = uuid.uuid4().hex[:10]
         self.sid = sid
         self.name = name.strip()[:18] or "Anônimo"
         self.avatar = avatar if avatar in AVATARS else random.choice(AVATARS)
         self.hand = []
         self.score = 0
         self.connected = True
-        self.is_bot = is_bot
+        self.departed = False
         self.free_mulligan_used = False
         self.last_seen = time.time()
 
@@ -97,8 +92,8 @@ class Player:
             "name": self.name,
             "avatar": self.avatar,
             "score": self.score,
-            "connected": self.connected,
-            "is_bot": self.is_bot,
+            "connected": self.connected and not self.departed,
+            "departed": self.departed,
             "is_host": is_host,
             "is_judge": is_judge,
             "has_submitted": has_submitted,
@@ -134,7 +129,7 @@ class FDPRoom:
         }
 
         # Estado da Partida
-        self.phase = "lobby"  # lobby | playing | judging | voting | round_result | game_over
+        self.phase = "lobby"  # lobby | playing | betting | judging | voting | round_result | game_over
         self.round_number = 0
         self.judge_index = 0
         self.judge_token = None
@@ -158,9 +153,6 @@ class FDPRoom:
         self.timer_remaining = 0
         self.timer_active = False
 
-        # Bot Rando Cardrissian
-        self.rando_player = None
-
     def touch(self):
         self.last_activity = time.time()
 
@@ -175,7 +167,10 @@ class FDPRoom:
         return p.pid if p else None
 
     def human_tokens(self):
-        return [t for t in self.player_order if t in self.players and not self.players[t].is_bot]
+        return [
+            t for t in self.player_order
+            if t in self.players and not self.players[t].departed
+        ]
 
     def active_human_tokens(self):
         return [t for t in self.human_tokens() if self.players[t].connected]
@@ -185,6 +180,8 @@ class FDPRoom:
         # Reconexão por token
         if token and token in self.players:
             p = self.players[token]
+            if p.departed:
+                return None, False, "Você saiu desta partida e não pode voltar enquanto ela estiver em andamento."
             p.sid = sid
             p.connected = True
             p.last_seen = time.time()
@@ -193,6 +190,9 @@ class FDPRoom:
             if avatar in AVATARS:
                 p.avatar = avatar
             return p, True, None
+
+        if self.phase != "lobby":
+            return None, False, "A partida já começou. Novos jogadores só podem entrar no Lobby."
 
         if len(self.human_tokens()) >= self.config["max_players"]:
             return None, False, f"Sala cheia! Limite de {self.config['max_players']} jogadores atingido."
@@ -206,77 +206,148 @@ class FDPRoom:
             final_name = f"{base_name[:15]} {suffix}"
             suffix += 1
 
-        new_player = Player(final_name, sid, avatar=avatar, token=token)
+        # Um token que não pertence a esta sala nunca é reutilizado.
+        new_player = Player(final_name, sid, avatar=avatar)
         self.players[new_player.token] = new_player
         self.player_order.append(new_player.token)
-
-        if self.phase != "lobby":
-            self._refill_hand(new_player)
 
         return new_player, False, None
 
     def disconnect_player(self, sid):
         for token, p in self.players.items():
             if p.sid == sid:
+                self.touch()
                 p.connected = False
+                p.sid = None
                 p.last_seen = time.time()
                 return token
         return None
 
     def remove_player(self, token):
-        if token not in self.players or self.players[token].is_bot:
+        if token not in self.players or self.players[token].departed:
             return False
-        p = self.players.pop(token)
-        self.white_discard.extend([c for c in p.hand if c != WILDCARD_TOKEN])
-        if token in self.player_order:
-            self.player_order.remove(token)
+        self.touch()
+        player = self.players[token]
+        was_active_game = self.phase not in ("lobby", "game_over")
 
-        # Transferir host se necessário
+        self.white_discard.extend([c for c in player.hand if c != WILDCARD_TOKEN])
+        player.hand = []
+        player.connected = False
+        player.sid = None
+        player.last_seen = time.time()
+
+        if was_active_game:
+            # Keep the seat and any submitted answer for the current game's history.
+            # Mark it departed so it no longer blocks this or future rounds.
+            player.departed = True
+            self.votes_cast.pop(token, None)
+            for submission in self.submissions:
+                submission["votes"] = [v for v in submission["votes"] if v != token]
+        else:
+            self.players.pop(token, None)
+            if token in self.player_order:
+                self.player_order.remove(token)
+
         humans = self.human_tokens()
         if self.host_token == token:
-            self.host_token = humans[0] if humans else None
+            self.host_token = next(
+                (t for t in self.active_human_tokens() if t != token),
+                next((t for t in humans if t != token), None),
+            )
 
-        min_req = 2 if (self._uses_rando() or self._is_democracy()) else self.MIN_PLAYERS
-        if self.phase != "lobby" and len(humans) < min_req:
-            self.phase = "lobby"
-            self.timer_active = False
-            self.submissions = []
-            self.current_black_card = None
-            if self.rando_player and "BOT_RANDO" in self.players:
-                del self.players["BOT_RANDO"]
-                self.rando_player = None
+        if was_active_game and len(humans) < self.MIN_PLAYERS:
+            self._abort_game_for_min_players()
             return True
 
-        # Se o juiz saiu durante a rodada, avança ou redefine
-        if self.phase in ("playing", "judging") and self.judge_token == token:
-            self.start_next_round(advance_judge=True)
-        elif self.phase == "playing":
+        if was_active_game and self.judge_token == token:
+            self._assign_replacement_judge()
+
+        if self.phase == "playing":
             self._check_all_submitted()
+        elif self.phase == "betting":
+            self._check_all_bets_done()
         elif self.phase == "voting":
             self._check_all_voted()
         return True
+
+    def _assign_replacement_judge(self):
+        candidates = self.active_human_tokens()
+        if self.phase == "playing":
+            unsubmitted = [t for t in candidates if not self._has_player_submitted(t)]
+            if unsubmitted:
+                candidates = unsubmitted
+        if not candidates:
+            candidates = self.human_tokens()
+        self.judge_token = candidates[0] if candidates else None
+        if self.judge_token in self.human_tokens():
+            self.judge_index = self.human_tokens().index(self.judge_token)
+
+    def _abort_game_for_min_players(self):
+        """Return to lobby only when a departure leaves fewer than three seats."""
+        self.phase = "lobby"
+        self.timer_active = False
+        self.timer_remaining = 0
+        self.current_black_card = None
+        self.submissions = []
+        self.bet_pot = 0
+        self.player_bet_used = set()
+        self.votes_cast = {}
+        self.round_winner_info = None
+        self.game_winner_info = None
+        self.judge_token = None
+        self.round_number = 0
+
+        for token, player in list(self.players.items()):
+            if player.departed:
+                self.players.pop(token, None)
+                if token in self.player_order:
+                    self.player_order.remove(token)
+            else:
+                player.score = 0
+                player.hand = []
+                player.free_mulligan_used = False
+
+        humans = self.human_tokens()
+        if self.host_token not in humans:
+            self.host_token = humans[0] if humans else None
 
     def update_config(self, requester_token, new_config):
         if requester_token != self.host_token or self.phase != "lobby":
             return False, "Apenas o anfitrião pode alterar configurações no Lobby."
 
+        if not isinstance(new_config, dict):
+            return False, "Configuração inválida."
+
         mode = new_config.get("mode", self.config["mode"])
-        if mode in GAME_MODES:
-            self.config["mode"] = mode
+        if not isinstance(mode, str) or mode not in GAME_MODES:
+            return False, "Modo de jogo inválido."
 
-        max_score = int(new_config.get("max_score", self.config["max_score"]))
-        self.config["max_score"] = max(3, min(20, max_score))
-
-        timer_sec = int(new_config.get("timer_seconds", self.config["timer_seconds"]))
-        self.config["timer_seconds"] = max(0, min(180, timer_sec))
+        max_score = new_config.get("max_score", self.config["max_score"])
+        timer_sec = new_config.get("timer_seconds", self.config["timer_seconds"])
+        if type(max_score) is not int or not 3 <= max_score <= 20:
+            return False, "A pontuação máxima precisa ser um número entre 3 e 20."
+        if type(timer_sec) is not int or not 0 <= timer_sec <= 180:
+            return False, "O tempo precisa ser um número entre 0 e 180 segundos."
 
         decks = new_config.get("decks", self.config["decks"])
-        valid_decks = [d for d in decks if d in DECK_METADATA]
-        if valid_decks:
-            self.config["decks"] = valid_decks
+        if (
+            not isinstance(decks, list)
+            or not decks
+            or any(not isinstance(d, str) or d not in DECK_METADATA for d in decks)
+        ):
+            return False, "Selecione ao menos um baralho válido."
 
-        self.config["wildcards_enabled"] = bool(new_config.get("wildcards_enabled", self.config["wildcards_enabled"]))
-        self.config["allow_reboot"] = bool(new_config.get("allow_reboot", self.config["allow_reboot"]))
+        wildcards_enabled = new_config.get("wildcards_enabled", self.config["wildcards_enabled"])
+        allow_reboot = new_config.get("allow_reboot", self.config["allow_reboot"])
+        if type(wildcards_enabled) is not bool or type(allow_reboot) is not bool:
+            return False, "As opções de cartas precisam ser booleanas."
+
+        self.config["mode"] = mode
+        self.config["max_score"] = max_score
+        self.config["timer_seconds"] = timer_sec
+        self.config["decks"] = list(dict.fromkeys(decks))
+        self.config["wildcards_enabled"] = wildcards_enabled
+        self.config["allow_reboot"] = allow_reboot
 
         if self.config["mode"] == "relampago":
             self.config["timer_seconds"] = 25
@@ -343,9 +414,6 @@ class FDPRoom:
         while len(player.hand) < size:
             player.hand.append(self._draw_white())
 
-    def _uses_rando(self):
-        return self.config["mode"] in ("rando", "caos_total")
-
     def _uses_gambling(self):
         return self.config["mode"] in ("aposta", "caos_total")
 
@@ -356,20 +424,30 @@ class FDPRoom:
         if requester_token != self.host_token:
             return False, "Apenas o anfitrião pode iniciar a partida."
 
+        if self.phase not in ("lobby", "game_over"):
+            return False, "A partida atual ainda está em andamento."
+
+        for token, player in list(self.players.items()):
+            if player.departed:
+                self.players.pop(token, None)
+                if token in self.player_order:
+                    self.player_order.remove(token)
+
         humans = self.human_tokens()
-        min_req = 2 if (self._uses_rando() or self._is_democracy()) else self.MIN_PLAYERS
-        if len(humans) < min_req:
-            return False, f"É necessário pelo menos {min_req} jogadores para este modo."
+        if len(humans) < self.MIN_PLAYERS:
+            return False, f"É necessário pelo menos {self.MIN_PLAYERS} jogadores para iniciar."
 
         self._build_decks()
         self.round_number = 0
         self.judge_index = -1
+        self.current_black_card = None
+        self.round_winner_info = None
+        self.submissions = []
+        self.bet_pot = 0
+        self.player_bet_used = set()
+        self.votes_cast = {}
         self.history = []
         self.game_winner_info = None
-
-        if self.rando_player and self.rando_player.token in self.players:
-            del self.players[self.rando_player.token]
-            self.rando_player = None
 
         for t in humans:
             p = self.players[t]
@@ -377,10 +455,6 @@ class FDPRoom:
             p.hand = []
             p.free_mulligan_used = False
             self._refill_hand(p)
-
-        if self._uses_rando():
-            self.rando_player = Player("Rando Cardrissian", sid=None, avatar="🤖", token="BOT_RANDO", is_bot=True)
-            self.players["BOT_RANDO"] = self.rando_player
 
         self.start_next_round(advance_judge=True)
         return True, None
@@ -395,6 +469,7 @@ class FDPRoom:
         self.round_winner_info = None
 
         humans = self.human_tokens()
+        judge_candidates = self.active_human_tokens() or humans
         if not humans:
             self.phase = "lobby"
             self.timer_active = False
@@ -402,15 +477,28 @@ class FDPRoom:
 
         if self._is_democracy():
             self.judge_token = None
-        elif forced_judge_token and forced_judge_token in humans:
+        elif forced_judge_token and forced_judge_token in judge_candidates:
             self.judge_token = forced_judge_token
             self.judge_index = humans.index(forced_judge_token)
         else:
-            if advance_judge:
-                self.judge_index = (self.judge_index + 1) % len(humans)
+            previous_judge = self.judge_token
+            previous_index = (
+                humans.index(previous_judge)
+                if previous_judge in humans
+                else self.judge_index
+            )
+            if not advance_judge and previous_judge in judge_candidates:
+                chosen_judge = previous_judge
             else:
-                self.judge_index = self.judge_index % len(humans)
-            self.judge_token = humans[self.judge_index]
+                chosen_judge = judge_candidates[0]
+                if advance_judge:
+                    for offset in range(1, len(humans) + 1):
+                        candidate = humans[(previous_index + offset) % len(humans)]
+                        if candidate in judge_candidates:
+                            chosen_judge = candidate
+                            break
+            self.judge_token = chosen_judge
+            self.judge_index = humans.index(chosen_judge)
 
         if self.current_black_card:
             self.black_discard.append(self.current_black_card)
@@ -421,22 +509,6 @@ class FDPRoom:
         for t in humans:
             p = self.players[t]
             self._refill_hand(p, self.HAND_SIZE + extra_draw)
-
-        if self._uses_rando() and self.rando_player:
-            rando_cards = []
-            for _ in range(pick):
-                c = self._draw_white()
-                while c == WILDCARD_TOKEN:
-                    c = self._draw_white()
-                rando_cards.append(c)
-            self.submissions.append({
-                "entry_id": str(uuid.uuid4())[:8],
-                "player_token": "BOT_RANDO",
-                "cards": rando_cards,
-                "revealed": False,
-                "is_bet": False,
-                "votes": [],
-            })
 
         self.phase = "playing"
         self._start_timer(self.config["timer_seconds"])
@@ -460,7 +532,11 @@ class FDPRoom:
 
     def submit_cards(self, player_token, card_indices, custom_texts=None, is_bet=False):
         self.touch()
-        if self.phase != "playing":
+        if type(is_bet) is not bool:
+            return False, "Tipo de jogada inválido."
+        if is_bet and self.phase != "betting":
+            return False, "A janela de apostas ainda não abriu."
+        if not is_bet and self.phase != "playing":
             return False, "Não é hora de jogar cartas."
         if player_token not in self.players:
             return False, "Jogador não encontrado."
@@ -469,6 +545,8 @@ class FDPRoom:
 
         player = self.players[player_token]
         pick = self.current_black_card["pick"]
+        if player.departed or not player.connected:
+            return False, "Você não está conectado à partida."
 
         if is_bet:
             if not self._uses_gambling():
@@ -485,11 +563,16 @@ class FDPRoom:
 
         if not isinstance(card_indices, list) or len(card_indices) != pick:
             return False, f"Selecione exatamente {pick} carta(s) na ordem correta."
+        if any(type(idx) is not int for idx in card_indices):
+            return False, "Índice de carta inválido."
 
         if len(set(card_indices)) != len(card_indices):
             return False, "Não é possível selecionar a mesma carta duas vezes."
 
-        custom_texts = custom_texts or {}
+        if custom_texts is None:
+            custom_texts = {}
+        if not isinstance(custom_texts, dict):
+            return False, "Texto das cartas inválido."
         chosen_cards = []
         for idx in card_indices:
             if type(idx) is not int or idx < 0 or idx >= len(player.hand):
@@ -522,7 +605,10 @@ class FDPRoom:
             "votes": [],
         })
 
-        self._check_all_submitted()
+        if is_bet:
+            self._check_all_bets_done()
+        else:
+            self._check_all_submitted()
         return True, None
 
     def _check_all_submitted(self):
@@ -533,6 +619,33 @@ class FDPRoom:
             self._move_to_judging_or_voting()
 
     def _move_to_judging_or_voting(self):
+        if self._uses_gambling():
+            eligible_bettors = [
+                t for t in self._expected_submitters()
+                if self._has_player_submitted(t)
+                and self.players[t].score >= 1
+                and t not in self.player_bet_used
+            ]
+            if eligible_bettors:
+                self.phase = "betting"
+                self._start_timer(15)
+                return
+        self._enter_judging_or_voting()
+
+    def _check_all_bets_done(self):
+        if self.phase != "betting":
+            return
+        eligible_bettors = [
+            t for t in self._expected_submitters()
+            if self._has_player_submitted(t)
+            and self.players[t].score >= 1
+            and t not in self.player_bet_used
+        ]
+        if not eligible_bettors:
+            self.timer_active = False
+            self._enter_judging_or_voting()
+
+    def _enter_judging_or_voting(self):
         random.shuffle(self.submissions)
         if self._is_democracy():
             for s in self.submissions:
@@ -546,8 +659,10 @@ class FDPRoom:
     def reveal_submission(self, requester_token, entry_id):
         if self.phase != "judging":
             return False, "Fase inválida."
-        if requester_token != self.judge_token and requester_token != self.host_token:
+        if requester_token != self.judge_token:
             return False, "Apenas o Juiz pode revelar as cartas."
+        if not isinstance(entry_id, str) or len(entry_id) > 40:
+            return False, "Jogada inválida."
         for s in self.submissions:
             if s["entry_id"] == entry_id:
                 s["revealed"] = True
@@ -557,7 +672,7 @@ class FDPRoom:
     def reveal_all_submissions(self, requester_token):
         if self.phase != "judging":
             return False, "Fase inválida."
-        if requester_token != self.judge_token and requester_token != self.host_token:
+        if requester_token != self.judge_token:
             return False, "Apenas o Juiz pode revelar todas as cartas."
         for s in self.submissions:
             s["revealed"] = True
@@ -567,12 +682,16 @@ class FDPRoom:
         self.touch()
         if self.phase != "judging":
             return False, "Não estamos na fase de julgamento."
-        if requester_token != self.judge_token and requester_token != self.host_token:
+        if requester_token != self.judge_token:
             return False, "Apenas o Juiz da rodada pode escolher a vencedora!"
+        if not isinstance(entry_id, str) or len(entry_id) > 40:
+            return False, "Jogada inválida."
 
         winner_entry = next((s for s in self.submissions if s["entry_id"] == entry_id), None)
         if not winner_entry:
             return False, "Jogada não encontrada."
+        if winner_entry["player_token"] == requester_token:
+            return False, "O Juiz não pode escolher a própria jogada."
 
         for s in self.submissions:
             s["revealed"] = True
@@ -584,11 +703,13 @@ class FDPRoom:
         self.touch()
         if self.phase != "voting":
             return False, "Não estamos em votação."
-        if voter_token not in self.players:
+        if voter_token not in self.players or self.players[voter_token].departed:
             return False, "Jogador inválido."
         if voter_token in self.votes_cast:
             return False, "Você já votou nesta rodada."
 
+        if not isinstance(entry_id, str) or len(entry_id) > 40:
+            return False, "Jogada inválida."
         entry = next((s for s in self.submissions if s["entry_id"] == entry_id), None)
         if not entry:
             return False, "Jogada não encontrada."
@@ -630,7 +751,6 @@ class FDPRoom:
                     "player_id": w_player.pid,
                     "player_name": w_player.name,
                     "player_avatar": w_player.avatar,
-                    "is_bot": w_player.is_bot,
                     "cards": entry["cards"],
                     "entry_id": entry["entry_id"],
                     "points_gained": points_awarded,
@@ -657,6 +777,8 @@ class FDPRoom:
         max_score = self.config["max_score"]
         champion = None
         for p in self.players.values():
+            if p.departed:
+                continue
             if p.score >= max_score:
                 if not champion or p.score > champion.score:
                     champion = p
@@ -668,10 +790,10 @@ class FDPRoom:
                 "winner_name": champion.name,
                 "winner_avatar": champion.avatar,
                 "winner_score": champion.score,
-                "is_rando_victory": champion.is_bot,
                 "ranking": [
-                    {"name": p.name, "avatar": p.avatar, "score": p.score, "is_bot": p.is_bot}
+                    {"name": p.name, "avatar": p.avatar, "score": p.score}
                     for p in ranking
+                    if not p.departed
                 ],
             }
         else:
@@ -686,6 +808,12 @@ class FDPRoom:
         player = self.players.get(player_token)
         if not player:
             return False, "Jogador não encontrado."
+        if player.departed or player_token == self.judge_token:
+            return False, "O Juiz e quem saiu da sala não podem trocar cartas nesta rodada."
+        if not player.connected or self._has_player_submitted(player_token):
+            return False, "Você já enviou sua jogada ou está desconectado."
+        if type(use_free) is not bool:
+            return False, "Opção de troca inválida."
         if not isinstance(card_indices, list) or not card_indices:
             return False, "Selecione ao menos uma carta para trocar."
 
@@ -695,6 +823,10 @@ class FDPRoom:
         )
         if not valid_idxs:
             return False, "Nenhuma carta válida selecionada para troca."
+        if any(type(i) is not int for i in card_indices) or len(valid_idxs) != len(card_indices):
+            return False, "Há índices de carta inválidos ou repetidos."
+        if len(set(valid_idxs)) != len(valid_idxs):
+            return False, "Há índices de carta inválidos ou repetidos."
 
         if use_free:
             if player.free_mulligan_used:
@@ -721,7 +853,7 @@ class FDPRoom:
         forced_judge = None
         if self.config["mode"] == "reinado" and self.round_winner_info:
             winners = self.round_winner_info.get("winners", [])
-            human_winners = [w for w in winners if not w["is_bot"]]
+            human_winners = winners
             if human_winners:
                 forced_judge = self.token_from_pid(human_winners[0]["player_id"])
 
@@ -735,12 +867,12 @@ class FDPRoom:
         if self.phase == "playing":
             self._auto_submit_missing()
             return True, None
+        elif self.phase == "betting":
+            self.timer_active = False
+            self._enter_judging_or_voting()
+            return True, None
         elif self.phase == "judging":
-            if self.submissions:
-                random_entry = random.choice(self.submissions)
-                self._finalize_round([random_entry])
-            else:
-                self.start_next_round()
+            return False, "Apenas o Juiz pode revelar as jogadas e escolher a vencedora."
             return True, None
         elif self.phase == "voting":
             self._resolve_democracy_round()
@@ -754,6 +886,8 @@ class FDPRoom:
         for t in self._expected_submitters():
             if not self._has_player_submitted(t):
                 p = self.players[t]
+                if not p.connected or p.departed:
+                    continue
                 if len(p.hand) < pick:
                     self._refill_hand(p, self.HAND_SIZE)
                 idxs = list(range(min(pick, len(p.hand))))
@@ -775,8 +909,11 @@ class FDPRoom:
             if self.phase == "playing":
                 self._auto_submit_missing()
                 return True
-            elif self.phase == "judging" and self.submissions:
-                self._finalize_round([random.choice(self.submissions)])
+            elif self.phase == "judging":
+                # O cronômetro termina, mas a decisão continua sendo exclusiva do Juiz.
+                return True
+            elif self.phase == "betting":
+                self._enter_judging_or_voting()
                 return True
             elif self.phase == "voting":
                 self._resolve_democracy_round()
@@ -793,6 +930,19 @@ class FDPRoom:
         if not humans:
             return False
 
+        expired_offline_tokens = [
+            p.token for p in humans
+            if not p.connected and now - p.last_seen > 7200
+        ]
+        for token in expired_offline_tokens:
+            self.remove_player(token)
+            changed = True
+            if self.phase == "lobby":
+                return True
+        humans = [self.players[t] for t in self.human_tokens()]
+        if not humans:
+            return changed
+
         host = self.players.get(self.host_token)
         if host and not host.connected and now - host.last_seen > self.HOST_GRACE_SECONDS:
             new_host = next((p for p in humans if p.connected), None)
@@ -800,39 +950,52 @@ class FDPRoom:
                 self.host_token = new_host.token
                 changed = True
 
+        judge = self.players.get(self.judge_token)
+        if (
+            self.phase in ("playing", "judging")
+            and judge
+            and (not judge.connected or judge.departed)
+            and now - judge.last_seen > self.AFK_GRACE_SECONDS
+        ):
+            self._assign_replacement_judge()
+            changed = True
+
         gone_long = any(
             (not p.connected) and now - p.last_seen > self.AFK_GRACE_SECONDS for p in humans
         )
         if gone_long:
-            before = (self.phase, len(self.submissions), len(self.votes_cast))
+            before = (self.phase, len(self.submissions), len(self.votes_cast), self.judge_token)
             if self.phase == "playing":
                 self._check_all_submitted()
             elif self.phase == "voting":
                 self._check_all_voted()
-            if before != (self.phase, len(self.submissions), len(self.votes_cast)):
+            after = (self.phase, len(self.submissions), len(self.votes_cast), self.judge_token)
+            if before != after:
                 changed = True
         return changed
 
     def reset_to_lobby(self, requester_token):
-        if requester_token != self.host_token:
-            return False, "Apenas o anfitrião pode voltar ao Lobby."
+        if requester_token != self.host_token or self.phase != "game_over":
+            return False, "Apenas o anfitrião pode voltar ao Lobby depois do fim da partida."
+        for token, player in list(self.players.items()):
+            if player.departed:
+                self.players.pop(token, None)
+                if token in self.player_order:
+                    self.player_order.remove(token)
         self.phase = "lobby"
         self.timer_active = False
+        self.timer_remaining = 0
         self.submissions = []
+        self.votes_cast = {}
         self.current_black_card = None
         self.round_winner_info = None
         self.game_winner_info = None
-        if self.rando_player and "BOT_RANDO" in self.players:
-            del self.players["BOT_RANDO"]
-            self.rando_player = None
         return True, None
 
     def get_state_for_player(self, viewer_token):
         viewer = self.players.get(viewer_token)
         players_list = []
         ordered_tokens = list(self.player_order)
-        if self.rando_player and "BOT_RANDO" in self.players:
-            ordered_tokens.append("BOT_RANDO")
 
         for t in ordered_tokens:
             if t not in self.players:
@@ -877,8 +1040,13 @@ class FDPRoom:
             "judge_avatar": judge_player.avatar if judge_player else None,
             "current_black_card": self.current_black_card,
             "submissions": public_submissions,
-            "submissions_count": sum(1 for s in self.submissions if not s["is_bet"]),
-            "expected_submissions": len(self._expected_submitters()) + (1 if self._uses_rando() else 0),
+            "submissions_count": sum(
+                1 for s in self.submissions
+                if not s["is_bet"]
+                and s["player_token"] in self.players
+                and not self.players[s["player_token"]].departed
+            ),
+            "expected_submissions": len(self._expected_submitters()),
             "bet_pot": self.bet_pot,
             "timer_remaining": self.timer_remaining,
             "timer_active": self.timer_active,
@@ -896,7 +1064,7 @@ class FDPRoom:
                 "has_submitted": self._has_player_submitted(viewer_token),
                 "can_bet": (
                     self._uses_gambling()
-                    and self.phase == "playing"
+                    and self.phase == "betting"
                     and viewer_token != self.judge_token
                     and self._has_player_submitted(viewer_token)
                     and viewer_token not in self.player_bet_used
