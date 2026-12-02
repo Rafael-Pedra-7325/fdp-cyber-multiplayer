@@ -834,6 +834,7 @@ _NEW_WHITE = {
         "A diarista que sabe todos os podres da família e cobra silêncio em dobro.",
         "Um político eleito com o voto dos mortos e o pau dos vivos.",
         "Um churrascão de laje onde a carne é o que tem menos tempero.",
+        "A Preta Gil mandando todo mundo tomar no cu com muito amor.",
         "Peidar no elevador cheio e a culpa cair no cachorro.",
         "O pastor pegando a dízima e a fiel no mesmo dia.",
         "Uma farra de rodoviária com cerveja quente e puta barata.",
