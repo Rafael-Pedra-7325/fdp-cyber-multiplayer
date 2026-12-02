@@ -3,10 +3,14 @@
 Servidor Flask + Flask-SocketIO para FDP: Edição Cyber-Noir Multiplayer.
 """
 
+import copy
 import os
+import re
 import secrets
 import threading
 import time
+import uuid
+from collections import defaultdict, deque
 
 from flask import Flask, jsonify, render_template, request
 from flask_socketio import SocketIO, emit, join_room, leave_room
@@ -21,10 +25,23 @@ app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
-# Em produção defina ALLOWED_ORIGINS (ex.: https://seu-app.onrender.com).
-# Várias origens: separe por vírgula. Sem a variável, aceita qualquer origem.
-_origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
-ALLOWED_ORIGINS = "*" if _origins == "*" else [o.strip() for o in _origins.split(",") if o.strip()]
+# Sem configuração, Socket.IO aceita apenas a mesma origem. Nunca abrir CORS com *.
+_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
+if _origins and "*" in _origins:
+    raise RuntimeError("ALLOWED_ORIGINS não pode conter '*'. Informe as origens confiáveis.")
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in _origins.split(",") if o.strip()] or None
+
+MAX_ROOMS = 500
+ROOM_CODE_RE = re.compile(r"^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6,7}$")
+ALLOWED_REACTIONS = {"💀", "😂", "🔥", "🤮", "🚨", "👑"}
+RATE_LIMITS = {
+    "connect": (30, 60),
+    "create_room": (5, 60),
+    "join_room_request": (60, 60),
+    "send_reaction": (20, 5),
+    "update_config": (30, 10),
+    "game_action": (90, 10),
+}
 
 socketio = SocketIO(
     app,
@@ -32,6 +49,7 @@ socketio = SocketIO(
     cors_allowed_origins=ALLOWED_ORIGINS,
     ping_timeout=60,
     ping_interval=25,
+    max_http_buffer_size=64000,
 )
 
 # Armazenamento em memória das salas ativas (requer -w 1 no Gunicorn)
@@ -39,6 +57,61 @@ rooms = {}  # room_code -> FDPRoom
 sid_to_session = {}  # sid -> {"room_code": str, "token": str}
 state_lock = threading.RLock()
 timer_task_started = False
+_rate_windows = defaultdict(deque)
+
+
+def rate_limited(event_name):
+    """Process-local event throttling; current deployment uses a single worker."""
+    limit, window_seconds = RATE_LIMITS.get(event_name, RATE_LIMITS["game_action"])
+    client_key = request.remote_addr or "unknown-client"
+    key = (client_key, event_name)
+    now = time.monotonic()
+    with state_lock:
+        timestamps = _rate_windows[key]
+        while timestamps and now - timestamps[0] >= window_seconds:
+            timestamps.popleft()
+        if len(timestamps) >= limit:
+            emit("error_msg", {"message": "Muitas ações em pouco tempo. Aguarde alguns segundos."})
+            return True
+        timestamps.append(now)
+        if len(_rate_windows) > 5000:
+            for old_key, old_timestamps in list(_rate_windows.items()):
+                while old_timestamps and now - old_timestamps[0] >= 120:
+                    old_timestamps.popleft()
+                if not old_timestamps:
+                    _rate_windows.pop(old_key, None)
+    return False
+
+
+def valid_payload(data):
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        emit("error_msg", {"message": "Formato de solicitação inválido."})
+        return None
+    return data
+
+
+def valid_name(value, fallback):
+    if value is None:
+        value = fallback
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if len(name) > 18:
+        name = name[:18]
+    return name or fallback
+
+
+def valid_reconnect_token(value):
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str) or len(value) > 40:
+        return False
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError, TypeError):
+        return False
 
 
 def broadcast_room_state(room_code):
@@ -48,8 +121,8 @@ def broadcast_room_state(room_code):
             return
         payloads = []
         for token, player in list(room.players.items()):
-            if player.connected and player.sid and not player.is_bot:
-                payloads.append((player.sid, room.get_state_for_player(token)))
+            if player.connected and player.sid:
+                payloads.append((player.sid, copy.deepcopy(room.get_state_for_player(token))))
 
     for sid, state in payloads:
         socketio.emit("room_state", state, to=sid)
@@ -119,8 +192,12 @@ def background_timer_loop():
 
             with state_lock:
                 for code, room in list(rooms.items()):
-                    # Limpa salas vazias ou abandonadas há mais de 2 horas
-                    if not room.human_tokens() or (now - room.last_activity > 7200):
+                    # Partidas ativas não expiram por inatividade; isso preserva a rodada.
+                    # Lobby e resultado sem atividade podem ser limpos depois de 2 horas.
+                    if not room.human_tokens() or (
+                        room.phase in ("lobby", "game_over")
+                        and now - room.last_activity > 7200
+                    ):
                         to_delete.append(code)
                         continue
                     if room.maintenance(now):
@@ -204,22 +281,41 @@ def health():
 
 @socketio.on("connect")
 def handle_connect():
+    if rate_limited("connect"):
+        return False
     ensure_timer_started()
 
 
 @socketio.on("create_room")
 def handle_create_room(data):
     ensure_timer_started()
-    data = data or {}
-    name = (data.get("name") or "Anfitrião").strip()
-    avatar = data.get("avatar") or "😈"
-    token = data.get("token")
+    if rate_limited("create_room"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    name = valid_name(data.get("name"), "Anfitrião")
+    if name is None:
+        emit("error_msg", {"message": "Nome inválido."})
+        return
+    avatar = data.get("avatar", "😈")
+    if not isinstance(avatar, str):
+        emit("error_msg", {"message": "Avatar inválido."})
+        return
+
+    with state_lock:
+        if len(rooms) >= MAX_ROOMS:
+            emit("error_msg", {"message": "O servidor atingiu o limite de salas. Tente novamente mais tarde."})
+            return
 
     detach_current_sid_from_other_room(request.sid)
 
     with state_lock:
+        if len(rooms) >= MAX_ROOMS:
+            emit("error_msg", {"message": "O servidor atingiu o limite de salas. Tente novamente mais tarde."})
+            return
         code = generate_room_code(rooms.keys())
-        host = Player(name=name, sid=request.sid, avatar=avatar, token=token)
+        host = Player(name=name, sid=request.sid, avatar=avatar)
         room = FDPRoom(code=code, host_player=host)
         rooms[code] = room
         sid_to_session[request.sid] = {"room_code": code, "token": host.token}
@@ -232,14 +328,35 @@ def handle_create_room(data):
 @socketio.on("join_room_request")
 def handle_join_room(data):
     ensure_timer_started()
-    data = data or {}
-    code = (data.get("room_code") or "").strip().upper()
-    name = (data.get("name") or "Jogador").strip()
+    if rate_limited("join_room_request"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    raw_code = data.get("room_code", "")
+    if not isinstance(raw_code, str):
+        emit("error_msg", {"message": "Código de sala inválido."})
+        return
+    code = raw_code.strip().upper()
+    if not ROOM_CODE_RE.fullmatch(code):
+        emit("error_msg", {"message": "Use o código de 6 ou 7 caracteres da sala."})
+        return
+    name = valid_name(data.get("name"), "Jogador")
+    if name is None:
+        emit("error_msg", {"message": "Nome inválido."})
+        return
     avatar = data.get("avatar")
-    token = data.get("token")
-    auto_reconnect = bool(data.get("auto_reconnect", False))
-
-    detach_current_sid_from_other_room(request.sid, target_room_code=code)
+    if avatar is not None and not isinstance(avatar, str):
+        emit("error_msg", {"message": "Avatar inválido."})
+        return
+    token = valid_reconnect_token(data.get("token"))
+    if token is False:
+        emit("error_msg", {"message": "Token de reconexão inválido. Atualize a página e entre novamente."})
+        return
+    auto_reconnect = data.get("auto_reconnect", False)
+    if type(auto_reconnect) is not bool:
+        emit("error_msg", {"message": "Solicitação de reconexão inválida."})
+        return
 
     with state_lock:
         room = rooms.get(code)
@@ -251,6 +368,31 @@ def handle_join_room(data):
                     "error_msg",
                     {"message": f"Sala '{code}' não encontrada. Verifique o código!"},
                 )
+            return
+
+        existing_player = room.players.get(token) if token else None
+        can_reconnect = existing_player is not None and not existing_player.departed
+        if room.phase != "lobby" and not can_reconnect:
+            if auto_reconnect:
+                emit("session_expired", {"room_code": code})
+                return
+            emit("error_msg", {"message": "A partida já começou. Novos jogadores não podem entrar."})
+            return
+        if (
+            room.phase == "lobby"
+            and not can_reconnect
+            and len(room.human_tokens()) >= room.config["max_players"]
+        ):
+            emit("error_msg", {"message": "Sala cheia! Limite de 12 jogadores atingido."})
+            return
+
+    # Só desconecta da sala anterior depois que sabemos que esta entrada é válida.
+    detach_current_sid_from_other_room(request.sid, target_room_code=code)
+
+    with state_lock:
+        room = rooms.get(code)
+        if not room:
+            emit("error_msg", {"message": f"Sala '{code}' não encontrada. Verifique o código!"})
             return
 
         player, reconnected, err = room.add_player(
@@ -294,11 +436,14 @@ def handle_leave_room():
         room = rooms.get(code)
         pname = "Um jogador"
         room_deleted = False
+        match_aborted = False
         if room:
             p = room.players.get(token)
             if p:
                 pname = f"{p.avatar} {p.name}"
+            was_in_match = room.phase not in ("lobby", "game_over")
             room.remove_player(token)
+            match_aborted = was_in_match and room.phase == "lobby"
             if not room.human_tokens():
                 rooms.pop(code, None)
                 cleanup_sessions_for_deleted_room(code)
@@ -306,7 +451,12 @@ def handle_leave_room():
 
     leave_room(code)
     if not room_deleted:
-        socketio.emit("toast", {"message": f"{pname} saiu da sala."}, to=code)
+        message = (
+            "Partida encerrada porque restaram menos de 3 jogadores."
+            if match_aborted
+            else f"{pname} saiu da sala. A partida continua para os demais."
+        )
+        socketio.emit("toast", {"message": message}, to=code)
         broadcast_room_state(code)
 
 
@@ -328,6 +478,11 @@ def handle_disconnect():
 
 @socketio.on("update_config")
 def handle_update_config(data):
+    if rate_limited("update_config"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -336,7 +491,7 @@ def handle_update_config(data):
         room = rooms.get(code)
         if not room:
             return
-        ok, err = room.update_config(sess["token"], data or {})
+        ok, err = room.update_config(sess["token"], data)
 
     if not ok:
         emit("error_msg", {"message": err})
@@ -346,9 +501,19 @@ def handle_update_config(data):
 
 @socketio.on("kick_player")
 def handle_kick_player(data):
+    if rate_limited("game_action"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    target_pid = data.get("player_id")
+    if not isinstance(target_pid, str) or len(target_pid) > 20:
+        emit("error_msg", {"message": "Jogador inválido."})
+        return
     target_sid = None
     code = None
     kicked = False
+    match_aborted = False
 
     with state_lock:
         sess = sid_to_session.get(request.sid)
@@ -358,13 +523,15 @@ def handle_kick_player(data):
         room = rooms.get(code)
         if not room or sess["token"] != room.host_token:
             return
-        target_id = room.token_from_pid((data or {}).get("player_id"))
+        target_id = room.token_from_pid(target_pid)
         if target_id and target_id != room.host_token and target_id in room.players:
             target = room.players[target_id]
             target_sid = target.sid
             if target_sid:
                 sid_to_session.pop(target_sid, None)
+            was_in_match = room.phase not in ("lobby", "game_over")
             room.remove_player(target_id)
+            match_aborted = was_in_match and room.phase == "lobby"
             kicked = True
 
     if kicked:
@@ -378,11 +545,20 @@ def handle_kick_player(data):
                 leave_room(code, sid=target_sid)
             except Exception:
                 pass
+        socketio.emit(
+            "toast",
+            {"message": "Partida encerrada porque restaram menos de 3 jogadores."}
+            if match_aborted
+            else {"message": "Um jogador saiu. A partida continua para os demais."},
+            to=code,
+        )
         broadcast_room_state(code)
 
 
 @socketio.on("start_game")
 def handle_start_game():
+    if rate_limited("game_action"):
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -402,7 +578,20 @@ def handle_start_game():
 
 @socketio.on("submit_cards")
 def handle_submit_cards(data):
-    data = data or {}
+    if rate_limited("game_action"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    if not isinstance(data.get("indices"), list):
+        emit("error_msg", {"message": "Seleção de cartas inválida."})
+        return
+    if "custom_texts" in data and not isinstance(data["custom_texts"], dict):
+        emit("error_msg", {"message": "Texto de carta inválido."})
+        return
+    if "is_bet" in data and type(data["is_bet"]) is not bool:
+        emit("error_msg", {"message": "Tipo de jogada inválido."})
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -413,9 +602,9 @@ def handle_submit_cards(data):
             return
         ok, err = room.submit_cards(
             player_token=sess["token"],
-            card_indices=data.get("indices", []),
+            card_indices=data["indices"],
             custom_texts=data.get("custom_texts", {}),
-            is_bet=bool(data.get("is_bet", False)),
+            is_bet=data.get("is_bet", False),
         )
 
     if not ok:
@@ -427,7 +616,17 @@ def handle_submit_cards(data):
 
 @socketio.on("reboot_hand")
 def handle_reboot_hand(data):
-    data = data or {}
+    if rate_limited("game_action"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    if not isinstance(data.get("indices"), list):
+        emit("error_msg", {"message": "Seleção de cartas inválida."})
+        return
+    if "use_free" in data and type(data["use_free"]) is not bool:
+        emit("error_msg", {"message": "Opção de troca inválida."})
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -438,8 +637,8 @@ def handle_reboot_hand(data):
             return
         ok, err = room.reboot_hand(
             player_token=sess["token"],
-            card_indices=data.get("indices", []),
-            use_free=bool(data.get("use_free", False)),
+            card_indices=data["indices"],
+            use_free=data.get("use_free", False),
         )
 
     if not ok:
@@ -451,6 +650,15 @@ def handle_reboot_hand(data):
 
 @socketio.on("reveal_submission")
 def handle_reveal_submission(data):
+    if rate_limited("game_action"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    entry_id = data.get("entry_id")
+    if not isinstance(entry_id, str) or len(entry_id) > 40:
+        emit("error_msg", {"message": "Jogada inválida."})
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -459,7 +667,7 @@ def handle_reveal_submission(data):
         room = rooms.get(code)
         if not room:
             return
-        ok, err = room.reveal_submission(sess["token"], (data or {}).get("entry_id"))
+        ok, err = room.reveal_submission(sess["token"], entry_id)
 
     if not ok:
         emit("error_msg", {"message": err})
@@ -470,6 +678,8 @@ def handle_reveal_submission(data):
 
 @socketio.on("reveal_all")
 def handle_reveal_all():
+    if rate_limited("game_action"):
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -489,6 +699,15 @@ def handle_reveal_all():
 
 @socketio.on("pick_winner")
 def handle_pick_winner(data):
+    if rate_limited("game_action"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    entry_id = data.get("entry_id")
+    if not isinstance(entry_id, str) or len(entry_id) > 40:
+        emit("error_msg", {"message": "Jogada inválida."})
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -497,7 +716,7 @@ def handle_pick_winner(data):
         room = rooms.get(code)
         if not room:
             return
-        ok, err = room.judge_pick_winner(sess["token"], (data or {}).get("entry_id"))
+        ok, err = room.judge_pick_winner(sess["token"], entry_id)
 
     if not ok:
         emit("error_msg", {"message": err})
@@ -508,6 +727,15 @@ def handle_pick_winner(data):
 
 @socketio.on("cast_vote")
 def handle_cast_vote(data):
+    if rate_limited("game_action"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
+    entry_id = data.get("entry_id")
+    if not isinstance(entry_id, str) or len(entry_id) > 40:
+        emit("error_msg", {"message": "Jogada inválida."})
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -516,7 +744,7 @@ def handle_cast_vote(data):
         room = rooms.get(code)
         if not room:
             return
-        ok, err = room.cast_vote(sess["token"], (data or {}).get("entry_id"))
+        ok, err = room.cast_vote(sess["token"], entry_id)
 
     if not ok:
         emit("error_msg", {"message": err})
@@ -527,6 +755,8 @@ def handle_cast_vote(data):
 
 @socketio.on("next_round")
 def handle_next_round():
+    if rate_limited("game_action"):
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -546,6 +776,8 @@ def handle_next_round():
 
 @socketio.on("force_advance")
 def handle_force_advance():
+    if rate_limited("game_action"):
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -569,6 +801,8 @@ def handle_force_advance():
 
 @socketio.on("return_lobby")
 def handle_return_lobby():
+    if rate_limited("game_action"):
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -587,6 +821,11 @@ def handle_return_lobby():
 
 @socketio.on("send_reaction")
 def handle_reaction(data):
+    if rate_limited("send_reaction"):
+        return
+    data = valid_payload(data)
+    if data is None:
+        return
     with state_lock:
         sess = sid_to_session.get(request.sid)
         if not sess:
@@ -595,7 +834,10 @@ def handle_reaction(data):
         room = rooms.get(code)
         if not room:
             return
-        emoji = str((data or {}).get("emoji", "😂"))[:4]
+        emoji = data.get("emoji", "😂")
+        if not isinstance(emoji, str) or emoji not in ALLOWED_REACTIONS:
+            emit("error_msg", {"message": "Reação inválida."})
+            return
         p = room.players.get(sess["token"])
         sender = p.name if p else ""
 
@@ -608,7 +850,8 @@ def handle_reaction(data):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    debug_requested = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    debug = debug_requested and os.environ.get("APP_ENV", "development").lower() != "production"
     socketio.run(
         app,
         host="0.0.0.0",
