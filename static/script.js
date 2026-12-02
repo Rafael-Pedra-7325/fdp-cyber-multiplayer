@@ -216,7 +216,7 @@
   };
 
   $("btn-leave").onclick = () => {
-    if (!confirm("Deseja realmente sair desta sala?")) return;
+    if (!confirm("Deseja voltar à tela inicial e sair da sala? Se a partida tiver pelo menos 3 jogadores, ela continuará para os demais.")) return;
     socket.emit("leave_room_request");
     localStorage.removeItem("fdp_room");
     savedRoom = null;
@@ -234,11 +234,13 @@
 
   $("btn-rules").onclick = () => $("modal-rules").classList.remove("hidden");
   $("btn-close-rules").onclick = () => $("modal-rules").classList.add("hidden");
+  $("btn-rules-back").onclick = () => $("modal-rules").classList.add("hidden");
   $("btn-history").onclick = () => {
     renderHistoryModal();
     $("modal-history").classList.remove("hidden");
   };
   $("btn-close-history").onclick = () => $("modal-history").classList.add("hidden");
+  $("btn-history-back").onclick = () => $("modal-history").classList.add("hidden");
 
   $("btn-sound").onclick = () => {
     soundEnabled = !soundEnabled;
@@ -335,6 +337,9 @@
   function renderState() {
     if (!state) return;
     $("header-room-code").textContent = state.room_code;
+    const invitesOpen = state.phase === "lobby";
+    $("btn-copy-link").classList.toggle("hidden", !invitesOpen);
+    $("btn-share-wa").classList.toggle("hidden", !invitesOpen);
 
     if (state.phase === "lobby") {
       showView("view-lobby");
@@ -349,7 +354,7 @@
   }
 
   function renderLobby() {
-    const humans = state.players.filter((p) => !p.is_bot);
+    const humans = state.players;
     $("lobby-count").textContent = humans.length;
     $("lobby-code-big").textContent = state.room_code;
 
@@ -454,17 +459,18 @@
       pill.className = "score-pill"
         + (p.is_judge ? " is-judge" : "")
         + (p.has_submitted && state.phase === "playing" ? " submitted" : "")
-        + (!p.connected && !p.is_bot ? " offline" : "")
+        + (!p.connected ? " offline" : "")
         + (p.id === state.me.id ? " is-me" : "");
 
       let statusIcon = "";
       if (p.is_judge) statusIcon = "👑";
       else if (state.phase === "playing") statusIcon = p.has_submitted ? "✅" : "⏳";
       else if (state.phase === "voting") statusIcon = p.has_voted ? "🗳️" : "⏳";
+      else if (state.phase === "betting") statusIcon = p.has_submitted ? "✅" : "⏳";
 
       pill.innerHTML = `
         <span>${escapeHtml(p.avatar)}</span>
-        <strong>${escapeHtml(p.name)}</strong>
+        <strong>${escapeHtml(p.name)}${p.departed ? " (saiu)" : ""}</strong>
         <span class="score-num">${p.score}</span>
         <span class="status-badge-sm">${statusIcon}</span>
       `;
@@ -477,7 +483,10 @@
     $("game-mode-badge").textContent = modeInfo ? `${modeInfo.icon} ${modeInfo.name.toUpperCase()}` : state.config.mode;
     $("game-pot-badge").classList.toggle("hidden", state.bet_pot <= 0);
     $("game-pot-badge").textContent = `🎰 POTE: +${state.bet_pot} PT`;
-    $("btn-force-advance").classList.toggle("hidden", !state.me.is_host);
+    $("btn-force-advance").classList.toggle(
+      "hidden",
+      !state.me.is_host || state.phase === "judging"
+    );
 
     updateTimerUI(state.timer_remaining, state.timer_active);
 
@@ -491,6 +500,10 @@
       statusMsg = state.me.is_judge
         ? "⚖️ SUA VEZ, JUIZ! Revele as cartas e clique na mais FDP!"
         : `⚖️ ${state.judge_avatar} ${state.judge_name} está julgando as respostas...`;
+    } else if (state.phase === "betting") {
+      statusMsg = state.me.can_bet
+        ? "🎰 Janela de apostas aberta por 15 segundos. Aposte outra jogada ou aguarde o julgamento."
+        : "🎰 Apostas abertas por alguns segundos. O juiz julgará em seguida.";
     } else if (state.phase === "voting") {
       statusMsg = state.me.has_voted
         ? "🗳️ Voto computado! Aguardando os demais..."
@@ -529,7 +542,7 @@
   function renderTableZone() {
     const grid = $("submissions-grid");
     const banner = $("round-winner-banner");
-    const canJudge = state.phase === "judging" && (state.me.is_judge || state.me.is_host);
+    const canJudge = state.phase === "judging" && state.me.is_judge;
     const hasHidden = state.submissions.some((s) => !s.revealed);
 
     $("btn-reveal-all").classList.toggle("hidden", !(canJudge && hasHidden));
@@ -624,7 +637,8 @@
     $("hand-count").textContent = me.hand.length;
 
     // Botão Troca Tática (Reboot)
-    const showReboot = state.config.allow_reboot && state.phase === "playing" && (me.score >= 1 || !me.free_mulligan_used);
+    const showReboot = state.config.allow_reboot && state.phase === "playing"
+      && !me.is_judge && !me.has_submitted && (me.score >= 1 || !me.free_mulligan_used);
     const rebootBtn = $("btn-reboot-mode");
     rebootBtn.classList.toggle("hidden", !showReboot);
     rebootBtn.classList.toggle("active-mode", rebootMode);
@@ -721,12 +735,10 @@
   function renderGameOver() {
     const gw = state.game_winner;
     if (!gw) return;
-    $("gameover-emoji").textContent = gw.is_rando_victory ? "🤖💀" : "🏆👑";
-    $("gameover-subtitle").textContent = gw.is_rando_victory ? "HUMILHAÇÃO HUMANA TOTAL" : "CAMPEÃO SUPREMO DO FDP";
+    $("gameover-emoji").textContent = "🏆👑";
+    $("gameover-subtitle").textContent = "CAMPEÃO SUPREMO DO FDP";
     $("gameover-title").textContent = `${gw.winner_avatar} ${gw.winner_name}`;
-    $("gameover-roast").textContent = gw.is_rando_victory
-      ? "Vocês conseguiram perder para um bot sorteando cartas aleatórias. Que vergonha!"
-      : `Com ${gw.winner_score} pontos de pura baixaria e zero arrependimento.`;
+    $("gameover-roast").textContent = "Com " + gw.winner_score + " pontos de pura baixaria e zero arrependimento.";
 
     const list = $("gameover-ranking");
     list.innerHTML = "";
