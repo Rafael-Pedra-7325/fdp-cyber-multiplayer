@@ -11,3 +11,7 @@ services:
         value: 3.11.11
       - key: SECRET_KEY
         generateValue: true
+      - key: APP_ENV
+        value: production
+      - key: ALLOWED_ORIGINS
+        value: https://fdp-cyber-multiplayer.onrender.com
